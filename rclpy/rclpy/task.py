@@ -212,10 +212,11 @@ class Future:
         if invoke:
             callback(self)
 
-    def _add_waiting_task(self, task: 'Task') -> None:
+    def _add_waiting_task(self, task: 'Task[Any]') -> None:
         """Schedule a task to resume when this future completes."""
         with self._lock:
             if not self._pending():
+                assert self._executor is not None
                 executor = self._executor()
                 if executor is not None:
                     executor._call_task_in_next_spin(task)

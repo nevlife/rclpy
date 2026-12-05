@@ -432,7 +432,87 @@ class TestExecutor(unittest.TestCase):
                 self.assertTrue(future1.done())
                 self.assertEqual('Sentinel Result 1', future1.result())
 
-    def test_create_task_during_spin(self):
+    def test_coroutine_exception_after_await(self) -> None:
+        """Exception in a coroutine after awaiting a future must propagate."""
+        self.assertIsNotNone(self.node.handle)
+        # EventsExecutor excluded - segfaults on exception propagation (#1641)
+        for cls in [SingleThreadedExecutor, MultiThreadedExecutor]:
+            with self.subTest(cls=cls):
+                executor = cls(context=self.context)
+                executor.add_node(self.node)
+
+                first_fut = executor.create_future()
+                second_fut = executor.create_future()
+
+                async def coro_that_raises() -> None:
+                    first_fut.set_result(None)
+                    await second_fut
+                    raise RuntimeError('Expected error after await')
+
+                task = executor.create_task(coro_that_raises)
+
+                executor.spin_until_future_complete(first_fut, timeout_sec=5)
+                self.assertFalse(task.done())
+                # Resolve the inner future — triggers resume
+                second_fut.set_result(None)
+
+                with self.assertRaises(RuntimeError) as cm:
+                    executor.spin_until_future_complete(task, timeout_sec=5)
+                self.assertIn('Expected error after await', str(cm.exception))
+
+    def test_cancel_task_while_awaiting_future(self) -> None:
+        """Cancelling a task parked on a future must not crash the dispatch loop."""
+        self.assertIsNotNone(self.node.handle)
+        # EventsExecutor excluded - see #1641
+        for cls in [SingleThreadedExecutor, MultiThreadedExecutor]:
+            with self.subTest(cls=cls):
+                executor = cls(context=self.context)
+                executor.add_node(self.node)
+
+                first_fut = executor.create_future()
+                second_fut = executor.create_future()
+                third_fut = executor.create_future()
+
+                async def coro() -> None:
+                    first_fut.set_result(None)
+                    await second_fut
+                    third_fut.set_result(None)
+
+                task = executor.create_task(coro)
+
+                executor.spin_until_future_complete(first_fut, timeout_sec=5)
+                self.assertFalse(task.done())
+
+                task.cancel()
+                self.assertTrue(task.cancelled())
+
+                second_fut.set_result(None)
+
+                executor.spin_until_future_complete(first_fut, timeout_sec=5)
+                self.assertFalse(third_fut.done())
+
+    def test_await_already_completed_future(self) -> None:
+        """Awaiting an already-completed future must resume and return its result."""
+        self.assertIsNotNone(self.node.handle)
+        # EventsExecutor excluded - see #1641
+        for cls in [SingleThreadedExecutor, MultiThreadedExecutor]:
+            with self.subTest(cls=cls):
+                executor = cls(context=self.context)
+                executor.add_node(self.node)
+
+                fut: Future[str] = executor.create_future()
+                fut.set_result('done')  # complete before the task runs
+
+                async def coro() -> str:
+                    return await fut  # type: ignore[return-value]
+
+                task = executor.create_task(coro)
+
+                executor.spin_until_future_complete(task, timeout_sec=5)
+                self.assertTrue(task.done())
+                self.assertEqual('done', task.result())
+
+    def test_create_task_during_spin(self) -> None:
         self.assertIsNotNone(self.node.handle)
         for cls in [SingleThreadedExecutor, EventsExecutor]:
             with self.subTest(cls=cls):
@@ -1118,6 +1198,61 @@ class TestExecutor(unittest.TestCase):
                     executor.shutdown()
                     self.node.destroy_publisher(pub)
                     self.node.destroy_subscription(sub)
+
+    def test_spin_preserves_node_membership_on_exit(self) -> None:
+        class StopSpinning(Exception):
+            pass
+
+        # EventsExecutor excluded - segfaults on exception propagation (#1641)
+        for cls in [SingleThreadedExecutor, MultiThreadedExecutor]:
+            for node_added_by_caller in (False, True):
+                with self.subTest(cls=cls, node_added_by_caller=node_added_by_caller):
+                    callback_raised = False
+
+                    def stop_spinning() -> None:
+                        nonlocal callback_raised
+                        # Later ticks let MultiThreadedExecutor collect the worker's exception.
+                        if not callback_raised:
+                            callback_raised = True
+                            raise StopSpinning()
+
+                    executor = cls(context=self.context)
+                    timer = self.node.create_timer(0.01, stop_spinning)
+                    try:
+                        if node_added_by_caller:
+                            self.assertTrue(executor.add_node(self.node))
+
+                        with self.assertRaises(StopSpinning):
+                            rclpy.spin(self.node, executor)
+
+                        self.assertEqual(node_added_by_caller, self.node in executor.get_nodes())
+                    finally:
+                        timer.cancel()
+                        if isinstance(executor, MultiThreadedExecutor):
+                            # A follow-up tick may still be queued when spin() raises.
+                            # Drain it before executor.shutdown() destroys the wait guard.
+                            executor._executor.shutdown()
+                        executor.shutdown()
+                        self.node.destroy_timer(timer)
+
+    def test_spin_once_and_spin_until_future_complete_preserve_node_membership(self) -> None:
+        for cls in [SingleThreadedExecutor, MultiThreadedExecutor, EventsExecutor]:
+            for node_added_by_caller in (False, True):
+                with self.subTest(cls=cls, node_added_by_caller=node_added_by_caller):
+                    executor = cls(context=self.context)
+                    try:
+                        if node_added_by_caller:
+                            self.assertTrue(executor.add_node(self.node))
+
+                        rclpy.spin_once(self.node, executor=executor, timeout_sec=0)
+                        self.assertEqual(node_added_by_caller, self.node in executor.get_nodes())
+
+                        future: Future[None] = executor.create_future()
+                        rclpy.spin_until_future_complete(
+                            self.node, future, executor, timeout_sec=0.01)
+                        self.assertEqual(node_added_by_caller, self.node in executor.get_nodes())
+                    finally:
+                        executor.shutdown()
 
 
 class _ParkingExecutor(MultiThreadedExecutor):

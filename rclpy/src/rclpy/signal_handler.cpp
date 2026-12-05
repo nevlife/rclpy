@@ -144,7 +144,6 @@ setup_deferred_signal_handler()
         wait_for_signal();
         if (g_signal_handler_installed.load()) {
           rclpy::shutdown_contexts();
-          // Only after the shutdown: a wait woken earlier sees a valid context and sleeps again.
           trigger_guard_conditions();
           invoke_callbacks();
         }
